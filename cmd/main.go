@@ -26,6 +26,7 @@ func RegisterCommand() *cobra.Command {
 		"本节点端口（HTTP 服务与 Raft RPC 共用）")
 	cmd.AddCommand(GetRunningCmd())
 	cmd.AddCommand(GetSecretCmd())
+	cmd.AddCommand(GetNodesCmd())
 	cmd.SetHelpCommand(GetHelpCmd())
 	return cmd
 }
