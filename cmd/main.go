@@ -21,7 +21,7 @@ func RegisterCommand() *cobra.Command {
 	}
 	flags := cmd.PersistentFlags()
 	flags.StringVar(&host, "host", defaultHost,
-		"本节点 IP（对外通告给其他节点，也是监听地址）")
+		"本节点 IP")
 	flags.StringVar(&port, "port", raft.DEFAULTPORT,
 		"本节点端口（HTTP 服务与 Raft RPC 共用）")
 	cmd.AddCommand(GetRunningCmd())
