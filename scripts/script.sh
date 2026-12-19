@@ -28,32 +28,71 @@ DATA_DIR=${RAFT_DATA_DIR:-"$ROOT_DIR/data"}
 LOG_DIR="$ROOT_DIR/logs"
 PID_DIR="$ROOT_DIR/run"
 BIN="$ROOT_DIR/bin/nexus"
-CLUSTER_ENV="$PID_DIR/cluster.env"
 DEFAULT_TOKEN="dev-raft-token"
 
-# 若未通过环境变量覆盖，则沿用当前已启动集群的配置（如 NODES=5）。
 _ENV_HOST=${HOST-}
 _ENV_NODES=${NODES-}
 _ENV_BASE_PORT=${BASE_PORT-}
-if [ -f "$CLUSTER_ENV" ]; then
-    # shellcheck disable=SC1090
-    source "$CLUSTER_ENV"
-fi
-HOST=${_ENV_HOST:-${HOST:-127.0.0.1}}
-NODES=${_ENV_NODES:-${NODES:-3}}
-BASE_PORT=${_ENV_BASE_PORT:-${BASE_PORT:-7777}}
+HOST=${_ENV_HOST:-127.0.0.1}
+NODES=${_ENV_NODES:-3}
+BASE_PORT=${_ENV_BASE_PORT:-7777}
 
 READY_TIMEOUT=${READY_TIMEOUT:-60}
 LEADER_TIMEOUT=${LEADER_TIMEOUT:-60}
 
 PORTS=()
 SEEDS=""
-for ((i = 0; i < NODES; i++)); do
-    p=$((BASE_PORT + i))
-    PORTS+=("$p")
-    [ -n "$SEEDS" ] && SEEDS+=","
-    SEEDS+="$HOST:$p"
-done
+
+cmd_build() {
+    echo "==> 编译 $BIN"
+    mkdir -p "$(dirname "$BIN")"
+    (cd "$ROOT_DIR" && go build -o "$BIN" ./cmd)
+}
+
+# 从环境变量或数据库 node_configs 表加载集群节点列表。
+load_cluster_nodes() {
+    PORTS=()
+    SEEDS=""
+
+    if [ -z "$_ENV_HOST" ] && [ -z "$_ENV_NODES" ] && [ -z "$_ENV_BASE_PORT" ] && [ -d "$DATA_DIR" ]; then
+        local first_db="" f
+        for f in "$DATA_DIR"/node-*.db; do
+            [ -f "$f" ] || continue
+            first_db="$f"
+            break
+        done
+
+        if [ -n "$first_db" ]; then
+            [ -x "$BIN" ] || cmd_build >/dev/null
+            local lines addr h p
+            lines=$("$BIN" nodes --db-dsn "$first_db" 2>/dev/null || true)
+            if [ -n "$lines" ]; then
+                while IFS= read -r addr; do
+                    [ -n "$addr" ] || continue
+                    h=${addr%:*}
+                    p=${addr##*:}
+                    HOST="$h"
+                    PORTS+=("$p")
+                    [ -n "$SEEDS" ] && SEEDS+=","
+                    SEEDS+="$addr"
+                done <<<"$lines"
+                NODES=${#PORTS[@]}
+                BASE_PORT=${PORTS[0]}
+                return 0
+            fi
+        fi
+    fi
+
+    local i p
+    for ((i = 0; i < NODES; i++)); do
+        p=$((BASE_PORT + i))
+        PORTS+=("$p")
+        [ -n "$SEEDS" ] && SEEDS+=","
+        SEEDS+="$HOST:$p"
+    done
+}
+
+load_cluster_nodes
 
 pid_file() { echo "$PID_DIR/node-$1.pid"; }
 log_file() { echo "$LOG_DIR/node-$1.log"; }
@@ -121,15 +160,6 @@ refresh_token() {
     TOKEN=$(load_token 2>/dev/null || true)
 }
 
-save_cluster_env() {
-    mkdir -p "$PID_DIR"
-    cat >"$CLUSTER_ENV" <<EOF
-HOST=$HOST
-NODES=$NODES
-BASE_PORT=$BASE_PORT
-EOF
-}
-
 TOKEN=""
 refresh_token
 
@@ -189,12 +219,6 @@ all_nodes_running() {
         fi
     done
     return 0
-}
-
-cmd_build() {
-    echo "==> 编译 $BIN"
-    mkdir -p "$(dirname "$BIN")"
-    (cd "$ROOT_DIR" && go build -o "$BIN" ./cmd)
 }
 
 start_one() {
@@ -265,7 +289,6 @@ cmd_start() {
     if [ -z "$TOKEN" ]; then
         TOKEN="$DEFAULT_TOKEN"
     fi
-    save_cluster_env
 
     local port
     for port in "${PORTS[@]}"; do
