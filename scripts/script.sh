@@ -28,7 +28,6 @@ DATA_DIR=${RAFT_DATA_DIR:-"$ROOT_DIR/data"}
 LOG_DIR="$ROOT_DIR/logs"
 PID_DIR="$ROOT_DIR/run"
 BIN="$ROOT_DIR/bin/nexus"
-SECRET_FILE="$DATA_DIR/.secret"
 CLUSTER_ENV="$PID_DIR/cluster.env"
 DEFAULT_TOKEN="dev-raft-token"
 
@@ -80,36 +79,46 @@ json_escape() {
     printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }
 
-# 读取当前生效的管理员密码：环境变量 > .secret 文件 > 节点数据库 > 默认值。
+# 从节点 SQLite 数据库（system_settings.auth_token）读取已持久化的管理员密码。
+db_token() {
+    local port db tok has_db=0
+    for port in "${PORTS[@]}"; do
+        if [ -f "$(db_file "$port")" ]; then
+            has_db=1
+            break
+        fi
+    done
+    [ "$has_db" -eq 1 ] || return 1
+
+    if [ ! -x "$BIN" ]; then
+        cmd_build >/dev/null
+    fi
+    for port in "${PORTS[@]}"; do
+        db=$(db_file "$port")
+        if [ -f "$db" ]; then
+            if tok=$("$BIN" secret get --db-dsn "$db" 2>/dev/null) && [ -n "$tok" ]; then
+                printf '%s\n' "$tok"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+# 读取当前生效的管理员密码：环境变量 > 数据库。
 load_token() {
     if [ -n "${RAFT_AUTH_TOKEN:-}" ]; then
         printf '%s\n' "$RAFT_AUTH_TOKEN"
         return 0
     fi
-    if [ -s "$SECRET_FILE" ]; then
-        tr -d '\r\n' <"$SECRET_FILE"
-        printf '\n'
+    if db_token; then
         return 0
     fi
-    if [ -x "$BIN" ]; then
-        local port db tok
-        for port in "${PORTS[@]}"; do
-            db=$(db_file "$port")
-            if [ -f "$db" ]; then
-                if tok=$("$BIN" secret get --db-dsn "$db" 2>/dev/null) && [ -n "$tok" ]; then
-                    printf '%s\n' "$tok"
-                    return 0
-                fi
-            fi
-        done
-    fi
-    printf '%s\n' "$DEFAULT_TOKEN"
+    return 1
 }
 
-save_secret_file() {
-    mkdir -p "$DATA_DIR"
-    printf '%s\n' "$1" >"$SECRET_FILE"
-    chmod 600 "$SECRET_FILE"
+refresh_token() {
+    TOKEN=$(load_token 2>/dev/null || true)
 }
 
 save_cluster_env() {
@@ -121,7 +130,8 @@ BASE_PORT=$BASE_PORT
 EOF
 }
 
-TOKEN=$(load_token)
+TOKEN=""
+refresh_token
 
 api_code() {
     local port=$1 tok=${2:-$TOKEN}
@@ -251,7 +261,10 @@ wait_leader() {
 cmd_start() {
     mkdir -p "$DATA_DIR" "$LOG_DIR" "$PID_DIR"
     cmd_build
-    save_secret_file "$TOKEN"
+    refresh_token
+    if [ -z "$TOKEN" ]; then
+        TOKEN="$DEFAULT_TOKEN"
+    fi
     save_cluster_env
 
     local port
@@ -343,7 +356,13 @@ cmd_logs() {
 # ---- secret 管理 ------------------------------------------------------------
 
 cmd_secret_get() {
-    printf '%s\n' "$(load_token)"
+    local tok
+    if tok=$(load_token); then
+        printf '%s\n' "$tok"
+        return 0
+    fi
+    echo "!! 数据库中尚未初始化管理员密码，请先启动集群或执行 $0 secret set <新密码>" >&2
+    return 1
 }
 
 cmd_secret_set() {
@@ -364,7 +383,8 @@ cmd_secret_set() {
         return 1
     fi
 
-    local old_token="$TOKEN"
+    refresh_token
+    local old_token="${TOKEN:-$DEFAULT_TOKEN}"
     local escaped_new
     escaped_new=$(json_escape "$new_token")
 
@@ -377,11 +397,11 @@ cmd_secret_set() {
             -d "{\"token\":\"$escaped_new\"}" \
             "$(base_url "$leader")/api/v1/secret" 2>/dev/null || true)
         if [ "$code" != "200" ]; then
-            echo "!! 向 Leader($leader) 修改管理员密码失败（HTTP ${code:-000}）" >&2
+            echo "!! 向 Leader(${leader}) 修改管理员密码失败（HTTP ${code:-000}）" >&2
             return 1
         fi
 
-        # 等待所有运行中节点应用 Raft 日志并生效新密码
+        # 等待所有运行中节点应用 Raft 日志并生效新密码（已持久化至各节点数据库）
         local port waited synced
         for port in "${PORTS[@]}"; do
             if pid_alive "$(node_pid "$port")"; then
@@ -396,7 +416,7 @@ cmd_secret_set() {
                     waited=$((waited + 1))
                 done
                 if [ "$synced" -ne 1 ]; then
-                    echo "!! 警告：节点 $port 暂未同步新密码" >&2
+                    echo "!! 警告：节点 ${port} 暂未同步新密码" >&2
                 fi
             elif [ -f "$(db_file "$port")" ]; then
                 [ -x "$BIN" ] || cmd_build >/dev/null
@@ -404,25 +424,17 @@ cmd_secret_set() {
             fi
         done
 
-        save_secret_file "$new_token"
         TOKEN="$new_token"
-        echo "==> 管理员密码已更新并同步至全集群"
+        echo "==> 管理员密码已更新至数据库并同步至全集群"
     else
-        local has_db=0 port
+        mkdir -p "$DATA_DIR"
+        [ -x "$BIN" ] || cmd_build >/dev/null
+        local port
         for port in "${PORTS[@]}"; do
-            [ -f "$(db_file "$port")" ] && has_db=1 && break
+            "$BIN" secret set --db-dsn "$(db_file "$port")" "$new_token"
         done
-        if [ "$has_db" -eq 1 ]; then
-            [ -x "$BIN" ] || cmd_build >/dev/null
-            for port in "${PORTS[@]}"; do
-                if [ -f "$(db_file "$port")" ]; then
-                    "$BIN" secret set --db-dsn "$(db_file "$port")" "$new_token"
-                fi
-            done
-        fi
-        save_secret_file "$new_token"
         TOKEN="$new_token"
-        echo "==> 管理员密码已保存（集群未运行，下次启动时生效）"
+        echo "==> 管理员密码已写入数据库（集群未运行，下次启动时生效）"
     fi
 }
 
@@ -541,6 +553,7 @@ cmd_test() {
             t_bad "启动集群失败"
             return 1
         fi
+        refresh_token
     fi
 
     local p leader="" follower=""
