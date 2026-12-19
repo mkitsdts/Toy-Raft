@@ -25,6 +25,7 @@ func RegisterCommand() *cobra.Command {
 	flags.StringVar(&port, "port", raft.DEFAULTPORT,
 		"本节点端口（HTTP 服务与 Raft RPC 共用）")
 	cmd.AddCommand(GetRunningCmd())
+	cmd.AddCommand(GetSecretCmd())
 	cmd.SetHelpCommand(GetHelpCmd())
 	return cmd
 }

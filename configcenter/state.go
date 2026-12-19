@@ -16,16 +16,17 @@ import (
 // configuration center (configs, namespaces, roles and Raft nodes) is expressed
 // as one of these commands so all nodes converge on the same state.
 const (
-	OpConfigPut       = "config.put"
-	OpConfigDelete    = "config.delete"
-	OpNamespaceCreate = "namespace.create"
-	OpNamespaceDelete = "namespace.delete"
-	OpRoleCreate      = "role.create"
-	OpRoleUpdate      = "role.update"
-	OpRoleDelete      = "role.delete"
-	OpRoleRotate      = "role.rotate"
-	OpNodeRegister    = "node.register"
-	OpNodeDelete      = "node.delete"
+	OpConfigPut        = "config.put"
+	OpConfigDelete     = "config.delete"
+	OpNamespaceCreate  = "namespace.create"
+	OpNamespaceDelete  = "namespace.delete"
+	OpRoleCreate       = "role.create"
+	OpRoleUpdate       = "role.update"
+	OpRoleDelete       = "role.delete"
+	OpRoleRotate       = "role.rotate"
+	OpNodeRegister     = "node.register"
+	OpNodeDelete       = "node.delete"
+	OpAdminTokenUpdate = "admin.token.update"
 )
 
 type configPutPayload struct {
@@ -74,6 +75,10 @@ type nodeRegisterPayload struct {
 
 type nodeDeletePayload struct {
 	ID uint `json:"id"`
+}
+
+type adminTokenPayload struct {
+	Token string `json:"token"`
 }
 
 // newCommand JSON-encodes payload as a Raft command of the given op type.
@@ -166,6 +171,12 @@ func (s *Store) ApplyCommand(cmd raft.Command) error {
 			return err
 		}
 		return s.applyNodeDelete(p)
+	case OpAdminTokenUpdate:
+		var p adminTokenPayload
+		if err := decodePayload(cmd.Value, &p); err != nil {
+			return err
+		}
+		return s.SetAuthToken(p.Token)
 	default:
 		return fmt.Errorf("unknown command op type %q", cmd.OpType)
 	}

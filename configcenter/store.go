@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 	"gorm.io/driver/sqlite"
@@ -18,7 +19,9 @@ import (
 var ErrNotFound = errors.New("record not found")
 
 type Store struct {
-	db *gorm.DB
+	db        *gorm.DB
+	authMu    sync.RWMutex
+	authToken string
 }
 
 func OpenStore(cfg DatabaseConfig) (*Store, error) {

@@ -71,6 +71,10 @@ type namespaceRequest struct {
 	Name string `json:"name"`
 }
 
+type secretRequest struct {
+	Token string `json:"token"`
+}
+
 func NewServer(store *Store, token string) *Server {
 	return &Server{store: store, token: token}
 }
@@ -99,6 +103,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	api.Handle("GET /api/v1/nodes", s.auth(s.requireAdmin(http.HandlerFunc(s.handleListNodes))))
 	api.Handle("POST /api/v1/nodes", s.auth(s.requireAdmin(http.HandlerFunc(s.handleRegisterNode))))
 	api.Handle("DELETE /api/v1/nodes/{id}", s.auth(s.requireAdmin(http.HandlerFunc(s.handleDeleteNode))))
+	api.Handle("PUT /api/v1/secret", s.auth(s.requireAdmin(http.HandlerFunc(s.handleUpdateSecret))))
 
 	mux.Handle("/api/", cors(api))
 
@@ -743,6 +748,43 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// PUT /api/v1/secret rotates the cluster admin token through Raft so every node
+// persists and immediately accepts the new password. Admin only.
+func (s *Server) handleUpdateSecret(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
+	defer r.Body.Close()
+	var req secretRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	req.Token = strings.TrimSpace(req.Token)
+	if req.Token == "" {
+		writeError(w, http.StatusBadRequest, "token is required")
+		return
+	}
+
+	if s.raft != nil {
+		cmd, err := newCommand(OpAdminTokenUpdate, adminTokenPayload{Token: req.Token})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to encode secret command")
+			return
+		}
+		if handled, committed := s.replicate(w, r, cmd); handled {
+			if committed {
+				writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+			}
+			return
+		}
+	}
+
+	if err := s.store.SetAuthToken(req.Token); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to update admin token")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
 func validatePort(port string) error {
 	n, err := strconv.Atoi(port)
 	if err != nil || n < 1 || n > 65535 {
@@ -755,6 +797,15 @@ func validatePort(port string) error {
 
 type principalContextKey struct{}
 
+func (s *Server) adminToken() string {
+	if s.store != nil {
+		if token := s.store.CachedAuthToken(); token != "" {
+			return token
+		}
+	}
+	return s.token
+}
+
 // auth resolves the Auth header: the master token grants full access, a role
 // token grants read access to that role's namespaces only.
 func (s *Server) auth(next http.Handler) http.Handler {
@@ -764,7 +815,7 @@ func (s *Server) auth(next http.Handler) http.Handler {
 			writeError(w, http.StatusUnauthorized, "invalid or missing Auth header")
 			return
 		}
-		if subtle.ConstantTimeCompare([]byte(provided), []byte(s.token)) == 1 {
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(s.adminToken())) == 1 {
 			next.ServeHTTP(w, withPrincipal(r, &principal{admin: true}))
 			return
 		}

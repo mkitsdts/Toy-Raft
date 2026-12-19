@@ -238,3 +238,37 @@ func TestNodeRegistration(t *testing.T) {
 		t.Fatalf("delete status = %d, want 204", status)
 	}
 }
+
+func TestUpdateAdminSecret(t *testing.T) {
+	server, ts := newTestServer(t)
+
+	// Role tokens cannot update admin secret.
+	role, err := server.store.CreateRole("viewer", "", nil)
+	if err != nil {
+		t.Fatalf("create role: %v", err)
+	}
+	if status, _, _ := do(t, ts, http.MethodPut, "/api/v1/secret", role.Token, `{"token":"hacked"}`); status != http.StatusForbidden {
+		t.Fatalf("role secret update status = %d, want 403", status)
+	}
+
+	// Empty token is rejected.
+	if status, _, _ := do(t, ts, http.MethodPut, "/api/v1/secret", adminToken, `{"token":"   "}`); status != http.StatusBadRequest {
+		t.Fatalf("empty secret status = %d, want 400", status)
+	}
+
+	// Admin updates the secret; old token stops working and new token works immediately.
+	const rotated = "rotated-admin-secret"
+	if status, _, _ := do(t, ts, http.MethodPut, "/api/v1/secret", adminToken, `{"token":"`+rotated+`"}`); status != http.StatusOK {
+		t.Fatalf("update secret status = %d, want 200", status)
+	}
+	if status, _, _ := do(t, ts, http.MethodGet, "/api/v1/whoami", adminToken, ""); status != http.StatusUnauthorized {
+		t.Fatalf("old token status = %d, want 401", status)
+	}
+	if status, _, body := do(t, ts, http.MethodGet, "/api/v1/whoami", rotated, ""); status != http.StatusOK || body["type"] != "admin" {
+		t.Fatalf("new token status = %d body = %v, want 200 admin", status, body)
+	}
+	persisted, err := server.store.GetAuthToken()
+	if err != nil || persisted != rotated {
+		t.Fatalf("persisted token = %q (err=%v), want %q", persisted, err, rotated)
+	}
+}
